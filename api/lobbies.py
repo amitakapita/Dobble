@@ -41,6 +41,8 @@ def create_lobby(
     room = manager.create_room(req.host_name)
     player_id = str(uuid.uuid4())
     room.add_player(player_id, req.host_name)
+    manager.save_room(room)
+    manager.register_as_open(room)
     return {
         "room_id": room.room_id,
         "player_id": player_id,
@@ -60,6 +62,8 @@ def join_lobby(
         room.add_player(player_id, req.player_name)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+    manager.save_room(room)
     return {
         "room_id": room.room_id,
         "player_id": player_id,
@@ -86,5 +90,8 @@ def start_lobby(
         start_game(room)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+    manager.save_room(room)
+    manager.mark_room_started(room_id)
 
     return {"status": "started", "room_id": room.room_id}

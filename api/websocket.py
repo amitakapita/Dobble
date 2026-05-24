@@ -37,6 +37,10 @@ async def websocket_endpoint(ws: WebSocket, room_id: str, player_id: str):
     try:
         while True:
             raw = await ws.receive_text()
+            room = manager.get_room(room_id)
+            if not room:
+                await ws.send_text(json.dumps({"type": "error", "detail": "Room no longer exists"}))
+                break
             await _handle_message(ws, room, player_id, raw)
 
     except WebSocketDisconnect:

@@ -3,8 +3,10 @@ import uuid
 
 from core.config import settings
 from models.enums import GameState
+from models.redis_keys import OPEN_ROOMS_KEY, ROOM_KEY, ROOM_TTL
 from models.room import GameRoom
-from services.redis_client import get_from_cache, set_to_cache, delete_from_cache, scan_keys
+from services.redis_client import get_from_cache, set_to_cache, delete_from_cache, scan_keys, update_room
+
 
 # Redis key conventions:
 #   room:{ROOM_ID}          → full serialized GameRoom state (JSON)
@@ -15,9 +17,6 @@ from services.redis_client import get_from_cache, set_to_cache, delete_from_cach
 #   in Redis. A Redis Set gives us O(1) add/remove and O(n) iteration over
 #   only the open rooms — no full-keyspace scan needed.
 
-ROOM_KEY = "room:{}"           # room:ABC123
-OPEN_ROOMS_KEY = "rooms:open"  # Redis Set of open room IDs
-ROOM_TTL = 60 * 60 * 6        # 6 hours — rooms auto-expire from Redis
 
 
 class GameManager:
@@ -51,13 +50,14 @@ class GameManager:
     def create_room(self, host_name: str) -> GameRoom:
         room_id = self._unique_room_id()
         room = GameRoom(room_id, host_name, max_players=settings.MAX_PLAYERS)
-
-        self._save_room(room)
-
-        # Register as open so list_open_rooms() can find it cheaply
-        set_to_cache(OPEN_ROOMS_KEY, room_id, is_set_member=True)
-
         return room
+
+    def save_room(self, room: GameRoom) -> None:
+        """
+        Persist the room's current state to Redis.
+        Must be called after every mutation (add_player, deal cards, claim, etc.).
+        """
+        update_room(room.room_id, room.to_redis_dict())
 
     def get_room(self, room_id: str) -> GameRoom | None:
         """
@@ -78,29 +78,24 @@ class GameManager:
 
         return room
 
-    def save_room(self, room: GameRoom) -> None:
-        """
-        Persist the room's current state to Redis.
-        Must be called after every mutation (add_player, deal cards, claim, etc.).
-        """
-        self._save_room(room)
+    def register_as_open(self, room: GameRoom) -> None:
+        """Add a room to the open-rooms Set so list_open_rooms() can find it."""
+        set_to_cache(OPEN_ROOMS_KEY, room.room_id, is_set_member=True)
 
-    def register_connection(self, room_id: str, player_id: str, ws) -> None:
-        """
-        Store a live WebSocket in the process-local connections dict.
-        Called from the WebSocket endpoint right after ws.accept().
-        """
-        self._connections.setdefault(room_id.upper(), {})[player_id] = ws
+    def mark_room_started(self, room_id: str) -> None:
+        """Remove from the open-rooms set once a game starts."""
+        set_to_cache(OPEN_ROOMS_KEY, room_id.upper(), remove_from_set=True)
 
-    def unregister_connection(self, room_id: str, player_id: str) -> None:
+    def cleanup_room(self, room_id: str) -> None:
         """
-        Remove a WebSocket from the local dict on disconnect.
+        Delete a finished room from Redis and remove it from the open set.
+        Called after game_over is broadcast.
         """
         room_id = room_id.upper()
-        if room_id in self._connections:
-            self._connections[room_id].pop(player_id, None)
-            if not self._connections[room_id]:
-                del self._connections[room_id]
+        delete_from_cache(ROOM_KEY.format(room_id))
+        # Remove from open set (safe to call even if it wasn't there)
+        self.mark_room_started(room_id)
+        self._connections.pop(room_id, None)
 
     def list_open_rooms(self) -> list[dict]:
         """
@@ -124,28 +119,26 @@ class GameManager:
                 })
         return result
 
-    def cleanup_room(self, room_id: str) -> None:
+    def register_connection(self, room_id: str, player_id: str, ws) -> None:
         """
-        Delete a finished room from Redis and remove it from the open set.
-        Called after game_over is broadcast.
+        Store a live WebSocket in the process-local connections dict.
+        Called from the WebSocket endpoint right after ws.accept().
+        """
+        self._connections.setdefault(room_id.upper(), {})[player_id] = ws
+
+    def unregister_connection(self, room_id: str, player_id: str) -> None:
+        """
+        Remove a WebSocket from the local dict on disconnect.
         """
         room_id = room_id.upper()
-        delete_from_cache(ROOM_KEY.format(room_id))
-        # Remove from open set (safe to call even if it wasn't there)
-        set_to_cache(OPEN_ROOMS_KEY, room_id, remove_from_set=True)
-        self._connections.pop(room_id, None)
-
-    def mark_room_started(self, room_id: str) -> None:
-        """Remove from the open-rooms set once a game starts."""
-        set_to_cache(OPEN_ROOMS_KEY, room_id.upper(), remove_from_set=True)
+        if room_id in self._connections:
+            self._connections[room_id].pop(player_id, None)
+            if not self._connections[room_id]:
+                del self._connections[room_id]
 
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
-
-    def _save_room(self, room: GameRoom) -> None:
-        key = ROOM_KEY.format(room.room_id)
-        set_to_cache(key, json.dumps(room.to_redis_dict()), ttl_seconds=ROOM_TTL)
 
     def _unique_room_id(self) -> str:
         """Generate a room ID that doesn't already exist in Redis."""

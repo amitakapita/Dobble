@@ -1,7 +1,10 @@
+import json
 import logging
 import os
 
 import redis
+
+from models.redis_keys import ROOM_KEY, ROOM_TTL
 
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
@@ -65,3 +68,8 @@ def scan_keys(set_key: str) -> list[str]:
     except redis.RedisError as e:
         logging.error(f"Redis SMEMBERS error [{set_key}]: {e}")
         return []
+
+def update_room(room_id: str, room_dict: dict, ttl_seconds: int = ROOM_TTL) -> bool:
+    """Overwrite the full room blob in Redis. Semantically a 'partial update'
+    at the call site, but always a full SET under the hood."""
+    return set_to_cache(ROOM_KEY.format(room_id), json.dumps(room_dict), ttl_seconds)
