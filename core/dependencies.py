@@ -22,7 +22,7 @@ def get_room(room_id: str, manager: GameManager = None):
     """
     if manager is None:
         manager = _manager
-    room = manager.rooms.get(room_id.upper())
+    room = manager.get_room(room_id)
     if not room:
         raise HTTPException(status_code=404, detail=f"Room '{room_id}' not found")
     return room

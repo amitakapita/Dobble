@@ -9,14 +9,31 @@ from models.player import Player
 
 
 class GameRoom:
-    def __init__(self, room_id: str, host_name: str, max_players: int = settings.MAX_PLAYERS):
+    """
+    Represents one game session.
+
+    SERIALIZABLE state (persisted in Redis):
+        room_id, host_name, max_players, state, center_pile, players
+
+    NON-SERIALIZABLE state (process-local, lives only in memory):
+        connections  — WebSocket objects can't cross process boundaries.
+                       GameManager keeps these in a separate in-memory dict,
+                       so Redis never sees them.
+    """
+
+    def __init__(
+        self,
+        room_id: str,
+        host_name: str,
+        max_players: int = settings.MAX_PLAYERS,
+    ):
         self.room_id = room_id
         self.host_name = host_name
         self.max_players = max_players
         self.state: GameState = GameState.WAITING
-        self.players: dict[str, Player] = {}          # player_id → Player
-        self.connections: dict[str, WebSocket] = {}   # player_id → WebSocket
-        self.center_pile: list[list[int]] = []        # face-up cards in the middle
+        self.players: dict[str, Player] = {}        # player_id → Player
+        self.connections: dict[str, WebSocket] = {} # player_id → WebSocket  (NOT persisted)
+        self.center_pile: list[list[int]] = []      # face-up cards in the middle
 
     # ------------------------------------------------------------------
     # Player management
@@ -38,10 +55,65 @@ class GameRoom:
         return self.players.pop(player_id, None)
 
     # ------------------------------------------------------------------
-    # State snapshot (each player gets a personalised view)
+    # Serialization — two separate views of the room's data
     # ------------------------------------------------------------------
 
-    def to_dict(self, for_player_id: Optional[str] = None) -> dict:
+    def to_redis_dict(self) -> dict:
+        """
+        Full state snapshot for Redis persistence.
+        Includes everything needed to fully reconstruct this room later,
+        including max_players and each player's full pile.
+        Does NOT include WebSocket connections — those are process-local.
+        """
+        return {
+            "room_id": self.room_id,
+            "host_name": self.host_name,
+            "max_players": self.max_players,
+            "state": self.state.value,          # store the raw string, not the enum object
+            "center_pile": self.center_pile,
+            "players": {
+                pid: {
+                    "player_id": p.player_id,
+                    "name": p.name,
+                    "score": p.score,
+                    "pile": p.pile,             # full pile needed to resume a game
+                }
+                for pid, p in self.players.items()
+            },
+        }
+
+    @classmethod
+    def from_redis_dict(cls, data: dict) -> "GameRoom":
+        """
+        Reconstruct a GameRoom from a Redis snapshot.
+        Called by GameManager every time an endpoint fetches a room.
+        The connections dict starts empty — players re-attach their
+        WebSockets when they reconnect.
+        """
+        room = cls(
+            room_id=data["room_id"],
+            host_name=data["host_name"],
+            max_players=data["max_players"],
+        )
+        room.state = GameState(data["state"])
+        room.center_pile = data["center_pile"]
+
+        for pid, pdata in data["players"].items():
+            player = Player(pdata["player_id"], pdata["name"])
+            player.score = pdata["score"]
+            player.pile = pdata["pile"]
+            room.players[pid] = player
+
+        # connections is intentionally left empty here —
+        # live WebSocket handles are re-registered by the WS endpoint on reconnect
+        return room
+
+    def to_client_dict(self, for_player_id: Optional[str] = None) -> dict:
+        """
+        Minimal snapshot sent to clients over WebSocket.
+        Only the requesting player sees their own top_card.
+        Never includes the full pile (that would let clients cheat).
+        """
         return {
             "room_id": self.room_id,
             "state": self.state,
@@ -54,7 +126,9 @@ class GameRoom:
         }
 
     # ------------------------------------------------------------------
-    # WebSocket broadcasting (kept here because it needs the connections dict)
+    # WebSocket broadcasting
+    # Connections live here because broadcast() is tightly coupled to them.
+    # GameManager re-attaches connections after loading a room from Redis.
     # ------------------------------------------------------------------
 
     async def broadcast(self, message: dict, exclude: Optional[str] = None):
@@ -80,9 +154,9 @@ class GameRoom:
                 self.connections.pop(player_id, None)
 
     async def broadcast_state(self):
-        """Send each player their personalised state snapshot."""
+        """Send each player their personalised client snapshot."""
         for pid in list(self.connections):
             await self.send_to(pid, {
                 "type": "state_update",
-                "data": self.to_dict(for_player_id=pid),
+                "data": self.to_client_dict(for_player_id=pid),
             })
