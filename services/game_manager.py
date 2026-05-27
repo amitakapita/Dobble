@@ -52,12 +52,12 @@ class GameManager:
         room = GameRoom(room_id, host_name, max_players=settings.MAX_PLAYERS)
         return room
 
-    def save_room(self, room: GameRoom) -> bool:
+    def save_room(self, room: GameRoom) -> None:
         """
         Persist the room's current state to Redis.
         Must be called after every mutation (add_player, deal cards, claim, etc.).
         """
-        return update_room(room.room_id, room.to_redis_dict())
+        update_room(room.room_id, room.to_redis_dict())
 
     def get_room(self, room_id: str) -> GameRoom | None:
         """
